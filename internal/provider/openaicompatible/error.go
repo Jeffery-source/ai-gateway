@@ -2,92 +2,65 @@ package openaicompatible
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 
-	"ai_gateway/internal/errors"
+	gatewayerrors "ai_gateway/internal/errors"
 )
 
+type upstreamError struct {
+	Message string          `json:"message"`
+	Code    json.RawMessage `json:"code"`
+}
+
+func (e upstreamError) code() string {
+	var code string
+	if err := json.Unmarshal(e.Code, &code); err == nil && code != "" {
+		return code
+	}
+	return "upstream_error"
+}
+
+func readProviderError(resp *http.Response) error {
+	var body struct {
+		Error upstreamError `json:"error"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil || body.Error.Message == "" {
+		body.Error.Message = fmt.Sprintf("provider returned HTTP %d", resp.StatusCode)
+	}
+	return mapProviderError(resp.StatusCode, body.Error.Message, body.Error.code())
+}
+
 func mapProviderRequestError(err error) error {
-
-	if err == nil {
-		return nil
-	}
-
-	if err == context.Canceled {
-		return err
-	}
-
-	if err == context.DeadlineExceeded {
-		return &errors.Error{
-			HTTPStatus: http.StatusGatewayTimeout,
-			Message:    "Provider request timeout",
-			Type:       errors.CodeProviderTimeout,
-			Code:       "provider_timeout",
-		}
-	}
-
-	return &errors.Error{
-		HTTPStatus: http.StatusBadGateway,
-		Message:    "Provider request failed",
-		Type:       errors.CodeProviderError,
-		Code:       "provider_unavailable",
+	switch {
+	case errors.Is(err, context.Canceled):
+		return context.Canceled
+	case errors.Is(err, context.DeadlineExceeded):
+		return mapProviderError(http.StatusGatewayTimeout, "Provider request timeout", "provider_timeout")
+	default:
+		return mapProviderError(http.StatusBadGateway, "Provider request failed", "provider_unavailable")
 	}
 }
 
-func mapProviderError(
-	status int,
-	message string,
-	code string,
-) error {
-
+func mapProviderError(status int, message string, code string) error {
+	var kind gatewayerrors.Code
 	switch status {
-
 	case http.StatusUnauthorized:
-		return &errors.Error{
-			HTTPStatus: http.StatusUnauthorized,
-			Message:    message,
-			Type:       errors.CodeAuthentication,
-			Code:       code,
-		}
-
+		kind = gatewayerrors.CodeAuthentication
 	case http.StatusForbidden:
-		return &errors.Error{
-			HTTPStatus: http.StatusForbidden,
-			Message:    message,
-			Type:       errors.CodePermissionDenied,
-			Code:       code,
-		}
-
+		kind = gatewayerrors.CodePermissionDenied
 	case http.StatusNotFound:
-		return &errors.Error{
-			HTTPStatus: http.StatusNotFound,
-			Message:    message,
-			Type:       errors.CodeNotFound,
-			Code:       code,
-		}
-
+		kind = gatewayerrors.CodeNotFound
 	case http.StatusTooManyRequests:
-		return &errors.Error{
-			HTTPStatus: http.StatusTooManyRequests,
-			Message:    message,
-			Type:       errors.CodeRateLimit,
-			Code:       code,
-		}
-
-	case http.StatusRequestTimeout:
-		return &errors.Error{
-			HTTPStatus: http.StatusGatewayTimeout,
-			Message:    message,
-			Type:       errors.CodeProviderTimeout,
-			Code:       code,
-		}
-
+		kind = gatewayerrors.CodeRateLimit
+	case http.StatusRequestTimeout, http.StatusGatewayTimeout:
+		status = http.StatusGatewayTimeout
+		kind = gatewayerrors.CodeProviderTimeout
 	default:
-		return &errors.Error{
-			HTTPStatus: http.StatusBadGateway,
-			Message:    message,
-			Type:       errors.CodeProviderError,
-			Code:       code,
-		}
+		status = http.StatusBadGateway
+		kind = gatewayerrors.CodeProviderError
 	}
+	return &gatewayerrors.Error{HTTPStatus: status, Message: message, Type: kind, Code: code}
 }

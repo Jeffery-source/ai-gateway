@@ -14,7 +14,7 @@ Implemented in the current codebase (V1):
 - **Provider abstraction** — all backends implement a single `ModelProvider` interface.
 - **OpenAI-compatible provider** — works with any OpenAI-compatible endpoint; used for OpenAI, DeepSeek, and Ollama (via its `/v1` compatibility endpoint).
 - **Mock provider** — returns deterministic responses for testing and local development without any external service.
-- **Streaming (SSE)** — `stream: true` responses are delivered as Server-Sent Events with a unified `chat.completion.chunk` format, terminated by `data: [DONE]`.
+- **Streaming (SSE)** — `stream: true` responses are delivered as Server-Sent Events with a unified `chat.completion.chunk` format. Successful streams end with `data: [DONE]`.
 - **Conversation management** — multi-turn conversations with history reuse via `conversation_id` (in-memory store).
 - **Structured error handling** — consistent JSON error responses with machine-readable `type` / `code` fields.
 - **Tests** — unit tests for config, conversation store, and chat/conversation services, run with the Go race detector.
@@ -80,7 +80,7 @@ Client
 ```
 Client
   → API Key authentication (middleware)
-  → Handler (SSE headers: text/event-stream, no-cache, keep-alive)
+  → Handler (decode and validate request)
   → ChatService.ChatStream
   → Conversation (if conversation_id is set: load history)
   → ModelRouter
@@ -92,13 +92,13 @@ Data path for each chunk:
 
 ```
 Provider
-  → ChatService (accumulates assistant content)
+  → ChatService (accumulates the assistant message when conversation_id is set)
   → StreamWriter
   → HTTP Handler (writeSSE: "data: {chunk}\n\n" + flush)
   → Client
 ```
 
-The stream is terminated with `data: [DONE]`. Provider chunks are converted into the gateway's unified `ChatCompletionChunk` format before being written to the client.
+Provider chunks are converted into the gateway's unified `ChatCompletionChunk` format. The gateway sends `data: [DONE]` after a successful stream and any conversation update.
 
 ## Provider Architecture
 
@@ -142,22 +142,22 @@ A `Conversation` groups messages belonging to the same multi-turn dialogue:
 1. `POST /v1/conversations` creates a conversation (ID format: `conv_<hex>`).
 2. Subsequent chat requests include `conversation_id`.
 3. `ChatService` loads the history from the conversation store, appends the current request messages, and sends the combined message list to the provider.
-4. After a successful completion, the request messages and the assistant reply are persisted to the conversation.
+4. After a successful completion, the request messages and the assistant reply are appended together. History retains tool calls, tool results and their IDs, including calls assembled from streamed fragments.
 
 The current implementation uses an **in-memory store** (`conversation.NewMemoryStore()`, protected by a `sync.RWMutex`). Conversations are lost when the process restarts. There is no Redis / MySQL / PostgreSQL persistence yet — that is roadmap work.
 
-If `conversation_id` is set but the conversation does not exist, the request fails (the store returns "conversation not found").
+An unknown conversation returns HTTP 404 with code `conversation_not_found`. If another request commits a turn using the same history first, the stale request fails with code `conversation_conflict` (HTTP 409 before streaming starts).
 
 ## Streaming
 
 Streaming uses Server-Sent Events. When `stream: true`:
 
-- The handler sets `Content-Type: text/event-stream`, `Cache-Control: no-cache`, `Connection: keep-alive`.
+- The first SSE frame sets `Content-Type: text/event-stream` and `Cache-Control: no-cache`.
 - Each chunk produced by the provider is converted into the unified `ChatCompletionChunk` JSON and written as `data: {...}\n\n`, followed by a flush.
-- The stream ends with `data: [DONE]\n\n`.
+- A successful stream ends with `data: [DONE]\n\n`.
 - For conversations, the accumulated assistant message is persisted after the stream completes.
 
-Note: once the stream has started, the HTTP status code can no longer be changed, so errors that occur mid-stream terminate the stream rather than producing a JSON error response.
+Before the first SSE frame, failures use the normal HTTP status and JSON error body. After streaming starts, the gateway sends the JSON error body in a final SSE `data:` frame and closes the stream without `[DONE]`.
 
 ## Authentication
 

@@ -7,6 +7,7 @@ const (
 	CodeAuthentication   Code = "authentication_error"
 	CodePermissionDenied Code = "permission_denied"
 	CodeNotFound         Code = "not_found"
+	CodeConflict         Code = "conflict"
 	CodeRateLimit        Code = "rate_limit"
 	CodeProviderError    Code = "provider_error"
 	CodeProviderTimeout  Code = "provider_timeout"

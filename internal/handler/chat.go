@@ -95,70 +95,56 @@ func (h *ChatHandler) ChatCompletions(
 	}
 }
 
-func writeSSE(
-	w http.ResponseWriter,
-	chunk *chat.ChatCompletionChunk,
-) error {
-
-	data, err := json.Marshal(chunk)
-	if err != nil {
+func writeSSE(w http.ResponseWriter, data []byte) error {
+	frame := make([]byte, 0, len(data)+8)
+	frame = append(frame, "data: "...)
+	frame = append(frame, data...)
+	frame = append(frame, '\n', '\n')
+	if _, err := w.Write(frame); err != nil {
 		return err
 	}
-
-	_, err = w.Write(
-		[]byte("data: " + string(data) + "\n\n"),
-	)
-
-	if err != nil {
-		return err
-	}
-
 	if f, ok := w.(http.Flusher); ok {
 		f.Flush()
 	}
-
 	return nil
 }
 
-func (h *ChatHandler) handleStream(
-	w http.ResponseWriter,
-	r *http.Request,
-	req *chat.ChatCompletionRequest,
-) {
+func setStreamHeaders(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+}
 
-	w.Header().Set(
-		"Content-Type",
-		"text/event-stream",
-	)
+func (h *ChatHandler) handleStream(w http.ResponseWriter, r *http.Request, req *chat.ChatCompletionRequest) {
+	started := false
+	var writeErr error
+	err := h.chatService.ChatStream(r.Context(), req, func(chunk *chat.ChatCompletionChunk) error {
+		data, err := json.Marshal(chunk)
+		if err != nil {
+			return err
+		}
+		if !started {
+			setStreamHeaders(w)
+			started = true
+		}
+		writeErr = writeSSE(w, data)
+		return writeErr
+	})
 
-	w.Header().Set(
-		"Cache-Control",
-		"no-cache",
-	)
-
-	w.Header().Set(
-		"Connection",
-		"keep-alive",
-	)
-
-	err := h.chatService.ChatStream(
-		r.Context(),
-		req,
-		func(chunk *chat.ChatCompletionChunk) error {
-			return writeSSE(w, chunk)
-		},
-	)
-
-	if err != nil {
-		// 流已经开始后，不能再正常修改 HTTP Status Code。
+	if r.Context().Err() != nil || writeErr != nil {
 		return
 	}
-
-	_, _ = w.Write(
-		[]byte("data: [DONE]\n\n"),
-	)
-
-	if f, ok := w.(http.Flusher); ok {
-		f.Flush()
+	if err != nil {
+		if !started {
+			WriteError(w, err)
+			return
+		}
+		_, response := errorDetails(err)
+		data, _ := json.Marshal(response)
+		_ = writeSSE(w, data)
+		return
 	}
+	if !started {
+		setStreamHeaders(w)
+	}
+	_ = writeSSE(w, []byte("[DONE]"))
 }

@@ -2,13 +2,11 @@ package service
 
 import (
 	"context"
-	"strings"
+	"slices"
 
 	"ai_gateway/internal/chat"
-	"ai_gateway/internal/conversation"
 	"ai_gateway/internal/modelrouter"
 	"ai_gateway/internal/provider"
-	"ai_gateway/internal/utils"
 )
 
 type ChatService struct {
@@ -16,197 +14,86 @@ type ChatService struct {
 	conversationService *ConversationService
 }
 
-func NewChatService(
-	router *modelrouter.Router,
-	conversationService *ConversationService,
-) *ChatService {
+func NewChatService(router *modelrouter.Router, conversationService *ConversationService) *ChatService {
 	return &ChatService{
 		router:              router,
 		conversationService: conversationService,
 	}
 }
 
-func (s *ChatService) Chat(
-	ctx context.Context,
-	req *chat.ChatCompletionRequest,
-) (*chat.ChatCompletionResponse, error) {
-
-	p, model, err := s.router.Resolve(req.Model)
-
+func (s *ChatService) Chat(ctx context.Context, req *chat.ChatCompletionRequest) (*chat.ChatCompletionResponse, error) {
+	p, providerReq, err := s.prepareRequest(req)
 	if err != nil {
 		return nil, err
 	}
 
-	messages, err := s.buildMessages(req)
-
+	historyLength := len(providerReq.Messages) - len(req.Messages)
+	response, err := p.Chat(ctx, &providerReq)
 	if err != nil {
 		return nil, err
 	}
-
-	providerReq := *req
-
-	providerReq.Model = model
-	providerReq.Messages = messages
-
-	response, err := p.Chat(
-		ctx,
-		&providerReq,
-	)
-
-	if err != nil {
-		return nil, err
-	}
-
 	if req.ConversationID != "" {
-
-		for _, message := range req.Messages {
-			err := s.conversationService.AddMessage(
-				req.ConversationID,
-				conversation.Message{
-					Role:    message.Role,
-					Content: utils.StringValue(message.Content),
-				},
-			)
-
-			if err != nil {
-				return nil, err
-			}
-		}
-
+		var reply *chat.Message
 		if len(response.Choices) > 0 {
-
-			message := response.Choices[0].Message
-
-			err := s.conversationService.AddMessage(
-				req.ConversationID,
-				conversation.Message{
-					Role:    message.Role,
-					Content: utils.StringValue(message.Content),
-				},
-			)
-
-			if err != nil {
-				return nil, err
-			}
+			reply = &response.Choices[0].Message
+		}
+		if err := s.saveTurn(ctx, req, historyLength, reply); err != nil {
+			return nil, err
 		}
 	}
-
 	return response, nil
 }
 
-func (s *ChatService) ChatStream(
-	ctx context.Context,
-	req *chat.ChatCompletionRequest,
-	writer provider.StreamWriter,
-) error {
-
-	p, model, err := s.router.Resolve(req.Model)
-
+func (s *ChatService) ChatStream(ctx context.Context, req *chat.ChatCompletionRequest, writer provider.StreamWriter) error {
+	p, providerReq, err := s.prepareRequest(req)
 	if err != nil {
 		return err
 	}
+	if req.ConversationID == "" {
+		return p.ChatStream(ctx, &providerReq, writer)
+	}
 
-	messages, err := s.buildMessages(req)
-
+	historyLength := len(providerReq.Messages) - len(req.Messages)
+	var reply streamedMessage
+	err = p.ChatStream(ctx, &providerReq, func(chunk *chat.ChatCompletionChunk) error {
+		for _, choice := range chunk.Choices {
+			reply.add(choice)
+		}
+		return writer(chunk)
+	})
 	if err != nil {
 		return err
+	}
+	return s.saveTurn(ctx, req, historyLength, reply.message())
+}
+
+func (s *ChatService) prepareRequest(req *chat.ChatCompletionRequest) (provider.ModelProvider, chat.ChatCompletionRequest, error) {
+	p, model, err := s.router.Resolve(req.Model)
+	if err != nil {
+		return nil, chat.ChatCompletionRequest{}, err
 	}
 
 	providerReq := *req
-
 	providerReq.Model = model
-	providerReq.Messages = messages
-
-	var assistantContent strings.Builder
-
-	err = p.ChatStream(
-		ctx,
-		&providerReq,
-		func(chunk *chat.ChatCompletionChunk) error {
-
-			for _, choice := range chunk.Choices {
-				assistantContent.WriteString(
-					choice.Delta.Content,
-				)
-			}
-
-			return writer(chunk)
-		},
-	)
-
-	if err != nil {
-		return err
-	}
-
 	if req.ConversationID != "" {
-
-		for _, message := range req.Messages {
-
-			err := s.conversationService.AddMessage(
-				req.ConversationID,
-				conversation.Message{
-					Role:    message.Role,
-					Content: utils.StringValue(message.Content),
-				},
-			)
-
-			if err != nil {
-				return err
-			}
-		}
-
-		err := s.conversationService.AddMessage(
-			req.ConversationID,
-			conversation.Message{
-				Role:    "assistant",
-				Content: assistantContent.String(),
-			},
-		)
-
+		history, err := s.conversationService.Get(req.ConversationID)
 		if err != nil {
-			return err
+			return nil, chat.ChatCompletionRequest{}, err
 		}
+		providerReq.Messages = slices.Concat(history.Messages, req.Messages)
 	}
-
-	return nil
+	return p, providerReq, nil
 }
 
-func (s *ChatService) buildMessages(
-	req *chat.ChatCompletionRequest,
-) ([]chat.Message, error) {
-
-	if req.ConversationID == "" {
-		return req.Messages, nil
+func (s *ChatService) saveTurn(ctx context.Context, req *chat.ChatCompletionRequest, historyLength int, reply *chat.Message) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-
-	conversation, err := s.conversationService.Get(
-		req.ConversationID,
-	)
-
-	if err != nil {
-		return nil, err
+	messages := req.Messages
+	if reply != nil {
+		messages = make([]chat.Message, 0, len(req.Messages)+1)
+		messages = append(messages, req.Messages...)
+		messages = append(messages, *reply)
 	}
-
-	messages := make(
-		[]chat.Message,
-		0,
-		len(conversation.Messages)+len(req.Messages),
-	)
-
-	for _, message := range conversation.Messages {
-		messages = append(
-			messages,
-			chat.Message{
-				Role:    message.Role,
-				Content: utils.StringPtr(message.Content),
-			},
-		)
-	}
-
-	messages = append(
-		messages,
-		req.Messages...,
-	)
-
-	return messages, nil
+	return s.conversationService.appendMessages(req.ConversationID, historyLength, messages)
 }

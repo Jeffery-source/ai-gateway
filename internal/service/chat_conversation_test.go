@@ -366,11 +366,11 @@ func TestChatServiceConversationStream(t *testing.T) {
 		)
 	}
 
-	if got.Messages[0].Content != "你好" {
+	if utils.StringValue(got.Messages[0].Content) != "你好" {
 		t.Fatalf(
 			"expected first message content %q, got %q",
 			"你好",
-			got.Messages[0].Content,
+			utils.StringValue(got.Messages[0].Content),
 		)
 	}
 
@@ -381,11 +381,11 @@ func TestChatServiceConversationStream(t *testing.T) {
 		)
 	}
 
-	if got.Messages[1].Content != expected {
+	if utils.StringValue(got.Messages[1].Content) != expected {
 		t.Fatalf(
 			"expected assistant content %q, got %q",
 			expected,
-			got.Messages[1].Content,
+			utils.StringValue(got.Messages[1].Content),
 		)
 	}
 }

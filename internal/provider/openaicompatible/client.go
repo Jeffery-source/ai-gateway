@@ -13,77 +13,24 @@ type Client struct {
 	client  *http.Client
 }
 
-func NewClient(
-	apiKey string,
-	baseURL string,
-) *Client {
-
+func NewClient(apiKey string, baseURL string) *Client {
 	return &Client{
 		apiKey:  apiKey,
 		baseURL: strings.TrimRight(baseURL, "/"),
-		client: &http.Client{
-			Timeout: 0,
-		},
+		client:  &http.Client{},
 	}
 }
 
-func (c *Client) Do(
-	ctx context.Context,
-	reqBody []byte,
-) (*http.Response, error) {
-
-	req, err := http.NewRequestWithContext(
-		ctx,
-		http.MethodPost,
-		c.baseURL+"/chat/completions",
-		bytes.NewReader(reqBody),
-	)
+func (c *Client) do(ctx context.Context, reqBody []byte, stream bool) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/chat/completions", bytes.NewReader(reqBody))
 	if err != nil {
 		return nil, err
 	}
 
-	req.Header.Set(
-		"Content-Type",
-		"application/json",
-	)
-
-	req.Header.Set(
-		"Authorization",
-		"Bearer "+c.apiKey,
-	)
-
-	return c.client.Do(req)
-}
-
-func (c *Client) DoStream(
-	ctx context.Context,
-	reqBody []byte,
-) (*http.Response, error) {
-
-	req, err := http.NewRequestWithContext(
-		ctx,
-		http.MethodPost,
-		c.baseURL+"/chat/completions",
-		bytes.NewReader(reqBody),
-	)
-	if err != nil {
-		return nil, err
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	if stream {
+		req.Header.Set("Accept", "text/event-stream")
 	}
-
-	req.Header.Set(
-		"Content-Type",
-		"application/json",
-	)
-
-	req.Header.Set(
-		"Authorization",
-		"Bearer "+c.apiKey,
-	)
-
-	req.Header.Set(
-		"Accept",
-		"text/event-stream",
-	)
-
 	return c.client.Do(req)
 }
